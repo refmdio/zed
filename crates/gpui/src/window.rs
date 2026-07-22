@@ -64,9 +64,9 @@ mod prompts;
 
 pub use a11y::A11ySubtreeBuilder;
 
-use self::a11y::A11y;
 #[cfg(not(target_family = "wasm"))]
 use self::a11y::ROOT_NODE_ID;
+use self::a11y::{A11y, QualifiedA11yNodeId};
 use crate::util::{
     atomic_incr_if_not_zero, ceil_to_device_pixel, floor_to_device_pixel, round_half_toward_zero,
     round_half_toward_zero_f64, round_stroke_to_device_pixel, round_to_device_pixel,
@@ -5611,17 +5611,29 @@ impl Window {
         action: accesskit::Action,
         listener: impl FnMut(Option<&accesskit::ActionData>, &mut Window, &mut App) + 'static,
     ) {
+        self.on_a11y_action_in_tree(accesskit::TreeId::ROOT, node_id, action, listener);
+    }
+
+    /// Register a listener for an accessibility action on a node in a specific tree.
+    pub fn on_a11y_action_in_tree(
+        &mut self,
+        tree_id: accesskit::TreeId,
+        node_id: accesskit::NodeId,
+        action: accesskit::Action,
+        listener: impl FnMut(Option<&accesskit::ActionData>, &mut Window, &mut App) + 'static,
+    ) {
         self.a11y
             .action_listeners
-            .get_or_insert_default(node_id)
+            .get_or_insert_qualified_default(QualifiedA11yNodeId::new(tree_id, node_id))
             .push((action, Box::new(listener)));
     }
 
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn handle_a11y_action(&mut self, request: accesskit::ActionRequest, cx: &mut App) {
+        let target = QualifiedA11yNodeId::new(request.target_tree, request.target_node);
         // Take listeners out temporarily so the closures can borrow Window
         // mutably, then restore them afterward.
-        if let Some(mut listeners) = self.a11y.action_listeners.remove(&request.target_node) {
+        if let Some(mut listeners) = self.a11y.action_listeners.remove_qualified(target) {
             let extra_data = request.data.as_ref();
             let mut matched = false;
             for (action, listener) in &mut listeners {
@@ -5632,7 +5644,7 @@ impl Window {
             }
             self.a11y
                 .action_listeners
-                .insert(request.target_node, listeners);
+                .insert_qualified(target, listeners);
             if matched {
                 return;
             }
@@ -6396,6 +6408,7 @@ mod tests {
         ParentElement as _, Pixels, Render, Styled as _, TestAppContext, Window, canvas, div, px,
         size,
     };
+    use accesskit::{Action, ActionRequest, NodeId, TreeId, Uuid};
     use std::{cell::Cell, rc::Rc};
 
     struct RootView {
@@ -6461,6 +6474,63 @@ mod tests {
         .unwrap();
 
         assert_eq!(child_bounds.get().size, size(px(300.), px(200.)));
+    }
+
+    #[gpui::test]
+    fn a11y_actions_route_by_tree_and_node(cx: &mut TestAppContext) {
+        let root_action_count = Rc::new(Cell::new(0));
+        let subtree_action_count = Rc::new(Cell::new(0));
+        let window = cx.add_window(|_, _| RootView {
+            explicit_size: false,
+            child_bounds: Rc::new(Cell::new(Bounds::default())),
+        });
+        let node_id = NodeId(1);
+        let subtree_id = TreeId(Uuid::from_u128(1));
+
+        let update_result = window.update(cx, |_, window, cx| {
+            window.on_a11y_action(node_id, Action::Click, {
+                let root_action_count = root_action_count.clone();
+                move |_, _, _| root_action_count.set(root_action_count.get() + 1)
+            });
+            window.on_a11y_action_in_tree(subtree_id, node_id, Action::Click, {
+                let subtree_action_count = subtree_action_count.clone();
+                move |_, _, _| subtree_action_count.set(subtree_action_count.get() + 1)
+            });
+
+            for _ in 0..2 {
+                window.handle_a11y_action(
+                    ActionRequest {
+                        action: Action::Click,
+                        target_tree: subtree_id,
+                        target_node: node_id,
+                        data: None,
+                    },
+                    cx,
+                );
+            }
+            window.handle_a11y_action(
+                ActionRequest {
+                    action: Action::Click,
+                    target_tree: TreeId(Uuid::from_u128(2)),
+                    target_node: node_id,
+                    data: None,
+                },
+                cx,
+            );
+            window.handle_a11y_action(
+                ActionRequest {
+                    action: Action::Click,
+                    target_tree: TreeId::ROOT,
+                    target_node: node_id,
+                    data: None,
+                },
+                cx,
+            );
+        });
+        assert!(update_result.is_ok(), "test window should remain available");
+
+        assert_eq!(root_action_count.get(), 1);
+        assert_eq!(subtree_action_count.get(), 2);
     }
 
     struct FocusForwarder {

@@ -155,21 +155,19 @@ impl<V> QualifiedA11yNodeMap<V> {
         self.get(node_id).is_some()
     }
 
-    pub(crate) fn remove(&mut self, node_id: &NodeId) -> Option<V> {
-        self.0.remove(&QualifiedA11yNodeId::root(*node_id))
+    pub(crate) fn remove_qualified(&mut self, node_id: QualifiedA11yNodeId) -> Option<V> {
+        self.0.remove(&node_id)
     }
 
     pub(crate) fn clear(&mut self) {
         self.0.clear();
     }
 
-    pub(crate) fn get_or_insert_default(&mut self, node_id: NodeId) -> &mut V
+    pub(crate) fn get_or_insert_qualified_default(&mut self, node_id: QualifiedA11yNodeId) -> &mut V
     where
         V: Default,
     {
-        self.0
-            .entry(QualifiedA11yNodeId::root(node_id))
-            .or_default()
+        self.0.entry(node_id).or_default()
     }
 }
 
