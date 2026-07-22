@@ -155,6 +155,7 @@ impl<V> QualifiedA11yNodeMap<V> {
         self.get(node_id).is_some()
     }
 
+    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn remove_qualified(&mut self, node_id: QualifiedA11yNodeId) -> Option<V> {
         self.0.remove(&node_id)
     }
@@ -203,6 +204,7 @@ pub(crate) struct A11y {
     active_this_frame: bool,
     pub(crate) nodes: A11yNodeBuilder,
     pub(crate) focus_ids: QualifiedA11yNodeMap<FocusId>,
+    root_focus_nodes: FxHashMap<FocusId, NodeId>,
     pub(crate) node_bounds: QualifiedA11yNodeMap<Bounds<Pixels>>,
     pub(crate) action_listeners: QualifiedA11yNodeMap<Vec<(Action, A11yActionListener)>>,
     /// The window's title, used to label the root node so assistive
@@ -231,6 +233,7 @@ impl A11y {
             active_this_frame: false,
             nodes: A11yNodeBuilder::new(),
             focus_ids: QualifiedA11yNodeMap::default(),
+            root_focus_nodes: FxHashMap::default(),
             node_bounds: QualifiedA11yNodeMap::default(),
             action_listeners: QualifiedA11yNodeMap::default(),
             window_title,
@@ -275,6 +278,20 @@ impl A11y {
 
     pub(crate) fn set_focusable(&mut self, node_id: NodeId, focus_id: FocusId) {
         self.focus_ids.insert(node_id, focus_id);
+        self.root_focus_nodes.insert(focus_id, node_id);
+    }
+
+    pub(crate) fn set_node_bounds(&mut self, node_id: NodeId, bounds: Bounds<Pixels>) {
+        self.node_bounds.insert(node_id, bounds);
+    }
+
+    pub(crate) fn sequential_focus_order(&self, focus_ids: &[FocusId]) -> Vec<NodeId> {
+        let mut seen = FxHashSet::default();
+        focus_ids
+            .iter()
+            .filter_map(|focus_id| self.root_focus_nodes.get(focus_id).copied())
+            .filter(|node_id| seen.insert(*node_id))
+            .collect()
     }
 
     /// Report `node_id` as the currently-focused node, if it is present in the
@@ -326,6 +343,7 @@ impl A11y {
     /// Clear per-frame state and push the root node to start a new frame.
     pub(crate) fn begin_frame(&mut self) {
         self.focus_ids.clear();
+        self.root_focus_nodes.clear();
         self.node_bounds.clear();
         self.action_listeners.clear();
         self.nodes.begin_frame(self.window_title.as_ref());
@@ -690,7 +708,7 @@ mod tests {
     // Import specific items rather than glob-importing `super`, which would pull
     // in gpui's own `test` attribute macro and shadow the standard one.
     use super::{A11y, A11yNodeBuilder, QualifiedA11yNodeId, ROOT_NODE_ID};
-    use crate::{Bounds, FocusId};
+    use crate::{Bounds, FocusHandle, FocusId, FocusMap};
     use accesskit::{NodeId, Role, TreeId, Uuid};
     use std::sync::{Arc, atomic::AtomicBool};
 
@@ -736,6 +754,23 @@ mod tests {
         assert!(a11y.node_bounds.get_qualified(subtree_node).is_some());
         assert!(a11y.action_listeners.get_qualified(root_node).is_some());
         assert!(a11y.action_listeners.get_qualified(subtree_node).is_some());
+    }
+
+    #[test]
+    fn sequential_focus_order_uses_last_root_node_and_deduplicates() {
+        let mut a11y = new_a11y();
+        let focus_map = Arc::new(FocusMap::default());
+        let first = FocusHandle::new(&focus_map);
+        let second = FocusHandle::new(&focus_map);
+
+        a11y.set_focusable(NodeId(1), first.id);
+        a11y.set_focusable(NodeId(2), first.id);
+        a11y.set_focusable(NodeId(3), second.id);
+
+        assert_eq!(
+            a11y.sequential_focus_order(&[first.id, first.id, second.id]),
+            vec![NodeId(2), NodeId(3)]
+        );
     }
 
     #[test]

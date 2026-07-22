@@ -2937,6 +2937,8 @@ impl Window {
                 tab_stop_count: self.next_frame.tab_stops.tab_stop_count(),
             };
             // clear the builder state regardless
+            let ordered_focus_ids = self.next_frame.tab_stops.ordered_tab_stop_focus_ids();
+            let sequential_focus_order = self.a11y.sequential_focus_order(&ordered_focus_ids);
             let tree_update = self.a11y.end_frame(frame_info);
 
             if should_send_a11y_update {
@@ -2944,7 +2946,11 @@ impl Window {
                     "Sending a11y tree update: {} nodes",
                     tree_update.nodes.len()
                 );
-                self.platform_window.a11y_tree_update(tree_update);
+                self.platform_window
+                    .a11y_tree_update(crate::PlatformAccessibilityUpdate {
+                        tree_update,
+                        sequential_focus_order,
+                    });
             }
         }
     }
@@ -5653,7 +5659,7 @@ impl Window {
         // Fall back to built-in action handling.
         match request.action {
             accesskit::Action::Click => {
-                if let Some(bounds) = self.a11y.node_bounds.get(&request.target_node).copied() {
+                if let Some(bounds) = self.a11y.node_bounds.get_qualified(target).copied() {
                     let center = bounds.center();
                     let mouse_down = PlatformInput::MouseDown(crate::MouseDownEvent {
                         button: MouseButton::Left,
@@ -5673,14 +5679,20 @@ impl Window {
                 }
             }
             accesskit::Action::Focus => {
-                if let Some(focus_id) = self.a11y.focus_ids.get(&request.target_node).copied()
+                if let Some(focus_id) = self.a11y.focus_ids.get_qualified(target).copied()
                     && let Some(handle) = FocusHandle::for_id(focus_id, &cx.focus_handles)
                 {
                     self.focus(&handle, cx);
                 }
             }
             accesskit::Action::Blur => {
-                self.blur();
+                if request.target_tree == accesskit::TreeId::ROOT {
+                    self.blur();
+                } else if let Some(focus_id) = self.a11y.focus_ids.get_qualified(target).copied()
+                    && self.focus == Some(focus_id)
+                {
+                    self.blur();
+                }
             }
             _ => {
                 log::debug!(
@@ -6403,6 +6415,7 @@ pub fn outline(
 
 #[cfg(test)]
 mod tests {
+    use super::QualifiedA11yNodeId;
     use crate::{
         AppContext as _, Bounds, Context, FocusHandle, InteractiveElement as _, IntoElement,
         ParentElement as _, Pixels, Render, Styled as _, TestAppContext, Window, canvas, div, px,
@@ -6536,6 +6549,45 @@ mod tests {
     struct FocusForwarder {
         a: FocusHandle,
         b: FocusHandle,
+    }
+
+    #[gpui::test]
+    fn built_in_a11y_focus_and_blur_use_qualified_targets(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, cx| FocusForwarder {
+            a: cx.focus_handle(),
+            b: cx.focus_handle(),
+        });
+        let node_id = NodeId(1);
+        let subtree_id = TreeId(Uuid::from_u128(1));
+
+        let update_result = window.update(cx, |this, window, cx| {
+            window.a11y.set_focusable(node_id, this.a.id);
+            window
+                .a11y
+                .focus_ids
+                .insert_qualified(QualifiedA11yNodeId::new(subtree_id, node_id), this.b.id);
+
+            let request = |action, target_tree| ActionRequest {
+                action,
+                target_tree,
+                target_node: node_id,
+                data: None,
+            };
+
+            window.handle_a11y_action(request(Action::Focus, subtree_id), cx);
+            assert!(this.b.is_focused(window));
+            window.handle_a11y_action(request(Action::Focus, TreeId::ROOT), cx);
+            assert!(this.a.is_focused(window));
+            window.handle_a11y_action(request(Action::Blur, subtree_id), cx);
+            assert!(this.a.is_focused(window));
+            window.handle_a11y_action(request(Action::Focus, subtree_id), cx);
+            window.handle_a11y_action(request(Action::Blur, subtree_id), cx);
+            assert!(window.focus.is_none());
+            window.handle_a11y_action(request(Action::Focus, TreeId::ROOT), cx);
+            window.handle_a11y_action(request(Action::Blur, TreeId::ROOT), cx);
+            assert!(window.focus.is_none());
+        });
+        assert!(update_result.is_ok(), "test window should remain available");
     }
 
     impl Render for FocusForwarder {

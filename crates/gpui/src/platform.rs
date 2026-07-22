@@ -635,6 +635,14 @@ pub struct A11yCallbacks {
     pub deactivation: Box<dyn Fn() + Send + 'static>,
 }
 
+/// An accessibility tree update and its matching sequential focus order.
+pub struct PlatformAccessibilityUpdate {
+    /// The complete AccessKit tree update.
+    pub tree_update: accesskit::TreeUpdate,
+    /// Root-tree node IDs in GPUI tab order.
+    pub sequential_focus_order: Vec<accesskit::NodeId>,
+}
+
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Default)]
 #[expect(missing_docs)]
 pub struct RequestFrameOptions {
@@ -853,8 +861,8 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     /// Initialize the accessibility adapter with callbacks.
     fn a11y_init(&self, _callbacks: A11yCallbacks) {}
 
-    /// Provide a TreeUpdate to the accessibility adapter.
-    fn a11y_tree_update(&self, _tree_update: accesskit::TreeUpdate) {}
+    /// Provide an accessibility update to the platform adapter.
+    fn a11y_tree_update(&self, _update: PlatformAccessibilityUpdate) {}
 
     /// Inform the adapter of updated window bounds.
     fn a11y_update_window_bounds(&self) {}

@@ -1030,7 +1030,11 @@ impl PlatformWindow for WindowsWindow {
         });
     }
 
-    fn a11y_tree_update(&self, tree_update: accesskit::TreeUpdate) {
+    fn a11y_tree_update(&self, update: gpui::PlatformAccessibilityUpdate) {
+        let gpui::PlatformAccessibilityUpdate {
+            tree_update,
+            sequential_focus_order: _,
+        } = update;
         let events = {
             let mut a11y = self.state.a11y.borrow_mut();
             a11y.as_mut()
