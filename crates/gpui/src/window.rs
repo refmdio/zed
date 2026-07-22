@@ -5613,8 +5613,7 @@ impl Window {
     ) {
         self.a11y
             .action_listeners
-            .entry(node_id)
-            .or_default()
+            .get_or_insert_default(node_id)
             .push((action, Box::new(listener)));
     }
 

@@ -103,7 +103,7 @@ use crate::*;
 pub(crate) mod debug;
 
 use crate::{App, Bounds, FocusId, Pixels, SharedString, Window};
-use accesskit::{Action, NodeId, TreeUpdate};
+use accesskit::{Action, NodeId, TreeId, TreeUpdate};
 use collections::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use std::hash::{Hash, Hasher};
@@ -114,6 +114,64 @@ use std::sync::{
 
 /// The fixed AccessKit node ID used for the root of every window's a11y tree.
 pub(crate) const ROOT_NODE_ID: NodeId = NodeId(0);
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct QualifiedA11yNodeId {
+    pub(crate) tree_id: TreeId,
+    pub(crate) node_id: NodeId,
+}
+
+impl QualifiedA11yNodeId {
+    pub(crate) fn new(tree_id: TreeId, node_id: NodeId) -> Self {
+        Self { tree_id, node_id }
+    }
+
+    pub(crate) fn root(node_id: NodeId) -> Self {
+        Self::new(TreeId::ROOT, node_id)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct QualifiedA11yNodeMap<V>(FxHashMap<QualifiedA11yNodeId, V>);
+
+impl<V> QualifiedA11yNodeMap<V> {
+    pub(crate) fn insert(&mut self, node_id: NodeId, value: V) -> Option<V> {
+        self.insert_qualified(QualifiedA11yNodeId::root(node_id), value)
+    }
+
+    pub(crate) fn insert_qualified(&mut self, node_id: QualifiedA11yNodeId, value: V) -> Option<V> {
+        self.0.insert(node_id, value)
+    }
+
+    pub(crate) fn get(&self, node_id: &NodeId) -> Option<&V> {
+        self.get_qualified(QualifiedA11yNodeId::root(*node_id))
+    }
+
+    pub(crate) fn get_qualified(&self, node_id: QualifiedA11yNodeId) -> Option<&V> {
+        self.0.get(&node_id)
+    }
+
+    pub(crate) fn contains_key(&self, node_id: &NodeId) -> bool {
+        self.get(node_id).is_some()
+    }
+
+    pub(crate) fn remove(&mut self, node_id: &NodeId) -> Option<V> {
+        self.0.remove(&QualifiedA11yNodeId::root(*node_id))
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    pub(crate) fn get_or_insert_default(&mut self, node_id: NodeId) -> &mut V
+    where
+        V: Default,
+    {
+        self.0
+            .entry(QualifiedA11yNodeId::root(node_id))
+            .or_default()
+    }
+}
 
 /// A listener for an accessibility action on a specific node.
 pub(crate) type A11yActionListener =
@@ -146,9 +204,9 @@ pub(crate) struct A11y {
     /// determine whether we should actually send the finished [`TreeUpdate`].
     active_this_frame: bool,
     pub(crate) nodes: A11yNodeBuilder,
-    pub(crate) focus_ids: FxHashMap<NodeId, FocusId>,
-    pub(crate) node_bounds: FxHashMap<NodeId, Bounds<Pixels>>,
-    pub(crate) action_listeners: FxHashMap<NodeId, Vec<(Action, A11yActionListener)>>,
+    pub(crate) focus_ids: QualifiedA11yNodeMap<FocusId>,
+    pub(crate) node_bounds: QualifiedA11yNodeMap<Bounds<Pixels>>,
+    pub(crate) action_listeners: QualifiedA11yNodeMap<Vec<(Action, A11yActionListener)>>,
     /// The window's title, used to label the root node so assistive
     /// technology can tell windows apart.
     window_title: Option<SharedString>,
@@ -174,9 +232,9 @@ impl A11y {
             active_flag,
             active_this_frame: false,
             nodes: A11yNodeBuilder::new(),
-            focus_ids: FxHashMap::default(),
-            node_bounds: FxHashMap::default(),
-            action_listeners: FxHashMap::default(),
+            focus_ids: QualifiedA11yNodeMap::default(),
+            node_bounds: QualifiedA11yNodeMap::default(),
+            action_listeners: QualifiedA11yNodeMap::default(),
             window_title,
             last_focus_without_node: None,
             debug: debug::A11yDebug::default(),
@@ -633,9 +691,9 @@ impl A11yNodeBuilder {
 mod tests {
     // Import specific items rather than glob-importing `super`, which would pull
     // in gpui's own `test` attribute macro and shadow the standard one.
-    use super::{A11y, A11yNodeBuilder, ROOT_NODE_ID};
-    use crate::FocusId;
-    use accesskit::{NodeId, Role};
+    use super::{A11y, A11yNodeBuilder, QualifiedA11yNodeId, ROOT_NODE_ID};
+    use crate::{Bounds, FocusId};
+    use accesskit::{NodeId, Role, TreeId, Uuid};
     use std::sync::{Arc, atomic::AtomicBool};
 
     fn test_node() -> accesskit::Node {
@@ -652,6 +710,34 @@ mod tests {
         let mut a11y = A11y::new(Arc::new(AtomicBool::new(true)), false, None);
         a11y.begin_frame();
         a11y
+    }
+
+    #[test]
+    fn qualified_storage_distinguishes_equal_node_ids_in_different_trees() {
+        let mut a11y = new_a11y();
+        let node_id = NodeId(1);
+        let root_node = QualifiedA11yNodeId::root(node_id);
+        let subtree_node = QualifiedA11yNodeId::new(TreeId(Uuid::from_u128(1)), node_id);
+
+        a11y.focus_ids
+            .insert_qualified(root_node, FocusId::default());
+        a11y.focus_ids
+            .insert_qualified(subtree_node, FocusId::default());
+        a11y.node_bounds
+            .insert_qualified(root_node, Bounds::default());
+        a11y.node_bounds
+            .insert_qualified(subtree_node, Bounds::default());
+        a11y.action_listeners
+            .insert_qualified(root_node, Vec::new());
+        a11y.action_listeners
+            .insert_qualified(subtree_node, Vec::new());
+
+        assert!(a11y.focus_ids.get_qualified(root_node).is_some());
+        assert!(a11y.focus_ids.get_qualified(subtree_node).is_some());
+        assert!(a11y.node_bounds.get_qualified(root_node).is_some());
+        assert!(a11y.node_bounds.get_qualified(subtree_node).is_some());
+        assert!(a11y.action_listeners.get_qualified(root_node).is_some());
+        assert!(a11y.action_listeners.get_qualified(subtree_node).is_some());
     }
 
     #[test]
