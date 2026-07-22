@@ -16,6 +16,8 @@ env:
 jobs:
   windows:
     runs-on: windows-2022
+    env:
+      CARGO_HOME: C:\c
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
         with:
@@ -24,6 +26,7 @@ jobs:
         shell: pwsh
         run: |
           if ((git rev-parse HEAD) -ne $env:A3_SHA) { throw "checkout SHA mismatch" }
+          git config --global core.longpaths true
           rustup toolchain install 1.95.0 --profile minimal --component clippy
           rustup default 1.95.0
           Write-Output "ImageOS=$env:ImageOS ImageVersion=$env:ImageVersion RUNNER_OS=$env:RUNNER_OS RUNNER_ARCH=$env:RUNNER_ARCH"
