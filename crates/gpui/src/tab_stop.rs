@@ -76,6 +76,9 @@ impl Default for TabStopMap {
 
 impl TabStopMap {
     pub fn insert(&mut self, focus_handle: &FocusHandle) {
+        if let Some(previous) = self.by_id.remove(&focus_handle.id) {
+            self.order.remove(&previous, ());
+        }
         self.insertion_history
             .push(TabStopOperation::Insert(focus_handle.clone()));
         let mut path = self.current_path.clone();
@@ -198,6 +201,19 @@ impl TabStopMap {
 
     pub(crate) fn tab_stop_count(&self) -> usize {
         self.by_id.values().filter(|node| node.tab_stop).count()
+    }
+
+    pub(crate) fn ordered_tab_stop_focus_ids(&self) -> Vec<FocusId> {
+        self.order
+            .iter()
+            .filter(|node| node.tab_stop)
+            .filter_map(|node| {
+                self.insertion_history
+                    .get(node.node_insertion_index)
+                    .and_then(TabStopOperation::focus_handle)
+                    .map(|handle| handle.id)
+            })
+            .collect()
     }
 
     fn focus_handle_for_order(&self, order: &TabStopNode) -> Option<FocusHandle> {
@@ -406,6 +422,19 @@ mod tests {
             tab_index_map.prev(Some(&expected[4].id)),
             Some(expected[3].clone())
         );
+    }
+
+    #[test]
+    fn replacing_a_focus_handle_updates_its_tab_order_entry() {
+        let focus_map = Arc::new(FocusMap::default());
+        let mut tab_stop_map = TabStopMap::default();
+        let handle = FocusHandle::new(&focus_map).tab_stop(true).tab_index(2);
+        tab_stop_map.insert(&handle);
+        let replacement = handle.clone().tab_index(0);
+        tab_stop_map.insert(&replacement);
+
+        assert_eq!(tab_stop_map.ordered_tab_stop_focus_ids(), vec![handle.id]);
+        assert_eq!(tab_stop_map.tab_stop_count(), 1);
     }
 
     #[test]
