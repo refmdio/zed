@@ -1,0 +1,85 @@
+name: Recovery Phase A native accessibility validation
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/ra-native-validation.yml
+
+permissions:
+  contents: read
+
+env:
+  TARGET_SHA: 8e720eeb89fc0e902f03a4a8d2f5e19ee2626aa0
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    env:
+      CARGO_HOME: C:\c
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          ref: ${{ env.TARGET_SHA }}
+      - name: Verify checkout and toolchain
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD) -ne $env:TARGET_SHA) { throw "checkout SHA mismatch" }
+          git config --global core.longpaths true
+          rustup toolchain install 1.95.0 --profile minimal --component clippy
+          rustup default 1.95.0
+          Write-Output "ImageOS=$env:ImageOS ImageVersion=$env:ImageVersion RUNNER_OS=$env:RUNNER_OS RUNNER_ARCH=$env:RUNNER_ARCH"
+          rustup show active-toolchain
+          rustc -Vv
+          cargo -V
+      - name: Validate gpui_windows
+        shell: pwsh
+        run: |
+          ./script/clippy.ps1 -p gpui_windows
+          if ($LASTEXITCODE) { throw "clippy exit $LASTEXITCODE" }
+          $env:RUSTFLAGS='-Dwarnings'
+          cargo test -p gpui_windows --all-features --no-run
+          if ($LASTEXITCODE) { throw "test build exit $LASTEXITCODE" }
+
+  macos:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          ref: ${{ env.TARGET_SHA }}
+      - name: Verify checkout and toolchain
+        run: |
+          test "$(git rev-parse HEAD)" = "$TARGET_SHA"
+          rustup toolchain install 1.95.0 --profile minimal --component clippy
+          rustup default 1.95.0
+          echo "ImageOS=$ImageOS ImageVersion=$ImageVersion RUNNER_OS=$RUNNER_OS RUNNER_ARCH=$RUNNER_ARCH"
+          rustup show active-toolchain
+          rustc -Vv
+          cargo -V
+      - name: Validate gpui_macos
+        run: |
+          ./script/clippy -p gpui_macos
+          RUSTFLAGS='-Dwarnings' cargo test -p gpui_macos --all-features --no-run
+
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          ref: ${{ env.TARGET_SHA }}
+      - name: Verify checkout and toolchain
+        run: |
+          test "$(git rev-parse HEAD)" = "$TARGET_SHA"
+          rustup toolchain install 1.95.0 --profile minimal --component clippy
+          rustup default 1.95.0
+          echo "ImageOS=$ImageOS ImageVersion=$ImageVersion RUNNER_OS=$RUNNER_OS RUNNER_ARCH=$RUNNER_ARCH"
+          rustup show active-toolchain
+          rustc -Vv
+          cargo -V
+      - name: Set up Linux dependencies
+        run: ./script/linux
+      - name: Validate gpui_linux
+        run: |
+          ./script/clippy -p gpui_linux
+          RUSTFLAGS='-Dwarnings' cargo test -p gpui_linux --all-features --no-run
