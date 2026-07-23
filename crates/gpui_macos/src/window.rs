@@ -1878,7 +1878,11 @@ impl PlatformWindow for MacWindow {
         lock.accesskit_adapter = Some(adapter);
     }
 
-    fn a11y_tree_update(&self, tree_update: accesskit::TreeUpdate) {
+    fn a11y_tree_update(&self, update: gpui::PlatformAccessibilityUpdate) {
+        let gpui::PlatformAccessibilityUpdate {
+            tree_update,
+            sequential_focus_order: _,
+        } = update;
         let events = {
             let mut lock = self.0.lock();
             lock.accesskit_adapter

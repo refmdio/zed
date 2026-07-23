@@ -1849,7 +1849,11 @@ impl PlatformWindow for WaylandWindow {
         self.borrow_mut().accesskit_adapter = Some(adapter);
     }
 
-    fn a11y_tree_update(&self, tree_update: accesskit::TreeUpdate) {
+    fn a11y_tree_update(&self, update: gpui::PlatformAccessibilityUpdate) {
+        let gpui::PlatformAccessibilityUpdate {
+            tree_update,
+            sequential_focus_order: _,
+        } = update;
         let mut state = self.borrow_mut();
         if let Some(adapter) = state.accesskit_adapter.as_mut() {
             adapter.update_if_active(|| tree_update);

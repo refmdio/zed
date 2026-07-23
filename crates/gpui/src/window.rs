@@ -64,9 +64,9 @@ mod prompts;
 
 pub use a11y::A11ySubtreeBuilder;
 
-use self::a11y::A11y;
 #[cfg(not(target_family = "wasm"))]
 use self::a11y::ROOT_NODE_ID;
+use self::a11y::{A11y, QualifiedA11yNodeId};
 use crate::util::{
     atomic_incr_if_not_zero, ceil_to_device_pixel, floor_to_device_pixel, round_half_toward_zero,
     round_half_toward_zero_f64, round_stroke_to_device_pixel, round_to_device_pixel,
@@ -2937,6 +2937,8 @@ impl Window {
                 tab_stop_count: self.next_frame.tab_stops.tab_stop_count(),
             };
             // clear the builder state regardless
+            let ordered_focus_ids = self.next_frame.tab_stops.ordered_tab_stop_focus_ids();
+            let sequential_focus_order = self.a11y.sequential_focus_order(&ordered_focus_ids);
             let tree_update = self.a11y.end_frame(frame_info);
 
             if should_send_a11y_update {
@@ -2944,7 +2946,11 @@ impl Window {
                     "Sending a11y tree update: {} nodes",
                     tree_update.nodes.len()
                 );
-                self.platform_window.a11y_tree_update(tree_update);
+                self.platform_window
+                    .a11y_tree_update(crate::PlatformAccessibilityUpdate {
+                        tree_update,
+                        sequential_focus_order,
+                    });
             }
         }
     }
@@ -5611,18 +5617,29 @@ impl Window {
         action: accesskit::Action,
         listener: impl FnMut(Option<&accesskit::ActionData>, &mut Window, &mut App) + 'static,
     ) {
+        self.on_a11y_action_in_tree(accesskit::TreeId::ROOT, node_id, action, listener);
+    }
+
+    /// Register a listener for an accessibility action on a node in a specific tree.
+    pub fn on_a11y_action_in_tree(
+        &mut self,
+        tree_id: accesskit::TreeId,
+        node_id: accesskit::NodeId,
+        action: accesskit::Action,
+        listener: impl FnMut(Option<&accesskit::ActionData>, &mut Window, &mut App) + 'static,
+    ) {
         self.a11y
             .action_listeners
-            .entry(node_id)
-            .or_default()
+            .get_or_insert_qualified_default(QualifiedA11yNodeId::new(tree_id, node_id))
             .push((action, Box::new(listener)));
     }
 
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn handle_a11y_action(&mut self, request: accesskit::ActionRequest, cx: &mut App) {
+        let target = QualifiedA11yNodeId::new(request.target_tree, request.target_node);
         // Take listeners out temporarily so the closures can borrow Window
         // mutably, then restore them afterward.
-        if let Some(mut listeners) = self.a11y.action_listeners.remove(&request.target_node) {
+        if let Some(mut listeners) = self.a11y.action_listeners.remove_qualified(target) {
             let extra_data = request.data.as_ref();
             let mut matched = false;
             for (action, listener) in &mut listeners {
@@ -5633,7 +5650,7 @@ impl Window {
             }
             self.a11y
                 .action_listeners
-                .insert(request.target_node, listeners);
+                .insert_qualified(target, listeners);
             if matched {
                 return;
             }
@@ -5642,7 +5659,7 @@ impl Window {
         // Fall back to built-in action handling.
         match request.action {
             accesskit::Action::Click => {
-                if let Some(bounds) = self.a11y.node_bounds.get(&request.target_node).copied() {
+                if let Some(bounds) = self.a11y.node_bounds.get_qualified(target).copied() {
                     let center = bounds.center();
                     let mouse_down = PlatformInput::MouseDown(crate::MouseDownEvent {
                         button: MouseButton::Left,
@@ -5662,19 +5679,32 @@ impl Window {
                 }
             }
             accesskit::Action::Focus => {
-                if let Some(focus_id) = self.a11y.focus_ids.get(&request.target_node).copied()
+                if let Some(focus_id) = self.a11y.focus_ids.get_qualified(target).copied()
                     && let Some(handle) = FocusHandle::for_id(focus_id, &cx.focus_handles)
                 {
                     self.focus(&handle, cx);
                 }
             }
             accesskit::Action::Blur => {
-                self.blur();
+                if request.target_tree == accesskit::TreeId::ROOT {
+                    self.blur();
+                } else if let Some(focus_id) = self.a11y.focus_ids.get_qualified(target).copied()
+                    && self.focus == Some(focus_id)
+                {
+                    self.blur();
+                } else {
+                    log::debug!(
+                        "Unhandled a11y blur on tree {:?}, node {:?}",
+                        request.target_tree,
+                        request.target_node
+                    );
+                }
             }
             _ => {
                 log::debug!(
-                    "Unhandled a11y action: {:?} on {:?}",
+                    "Unhandled a11y action: {:?} on tree {:?}, node {:?}",
                     request.action,
+                    request.target_tree,
                     request.target_node
                 );
             }
@@ -6392,12 +6422,17 @@ pub fn outline(
 
 #[cfg(test)]
 mod tests {
+    use super::QualifiedA11yNodeId;
     use crate::{
-        AppContext as _, Bounds, Context, FocusHandle, InteractiveElement as _, IntoElement,
-        ParentElement as _, Pixels, Render, Styled as _, TestAppContext, Window, canvas, div, px,
-        size,
+        AppContext as _, Bounds, Context, DispatchPhase, FocusHandle, InteractiveElement as _,
+        IntoElement, MouseDownEvent, ParentElement as _, Pixels, Render, Styled as _,
+        TestAppContext, Window, canvas, div, point, px, size,
     };
-    use std::{cell::Cell, rc::Rc};
+    use accesskit::{Action, ActionRequest, NodeId, TreeId, Uuid};
+    use std::{
+        cell::{Cell, RefCell},
+        rc::Rc,
+    };
 
     struct RootView {
         explicit_size: bool,
@@ -6464,9 +6499,156 @@ mod tests {
         assert_eq!(child_bounds.get().size, size(px(300.), px(200.)));
     }
 
+    #[gpui::test]
+    fn a11y_actions_route_by_tree_and_node(cx: &mut TestAppContext) {
+        let root_action_count = Rc::new(Cell::new(0));
+        let subtree_action_count = Rc::new(Cell::new(0));
+        let window = cx.add_window(|_, _| RootView {
+            explicit_size: false,
+            child_bounds: Rc::new(Cell::new(Bounds::default())),
+        });
+        let node_id = NodeId(1);
+        let subtree_id = TreeId(Uuid::from_u128(1));
+
+        let update_result = window.update(cx, |_, window, cx| {
+            window.on_a11y_action(node_id, Action::Click, {
+                let root_action_count = root_action_count.clone();
+                move |_, _, _| root_action_count.set(root_action_count.get() + 1)
+            });
+            window.on_a11y_action_in_tree(subtree_id, node_id, Action::Click, {
+                let subtree_action_count = subtree_action_count.clone();
+                move |_, _, _| subtree_action_count.set(subtree_action_count.get() + 1)
+            });
+
+            for _ in 0..2 {
+                window.handle_a11y_action(
+                    ActionRequest {
+                        action: Action::Click,
+                        target_tree: subtree_id,
+                        target_node: node_id,
+                        data: None,
+                    },
+                    cx,
+                );
+            }
+            window.handle_a11y_action(
+                ActionRequest {
+                    action: Action::Click,
+                    target_tree: TreeId(Uuid::from_u128(2)),
+                    target_node: node_id,
+                    data: None,
+                },
+                cx,
+            );
+            window.handle_a11y_action(
+                ActionRequest {
+                    action: Action::Click,
+                    target_tree: TreeId::ROOT,
+                    target_node: node_id,
+                    data: None,
+                },
+                cx,
+            );
+        });
+        assert!(update_result.is_ok(), "test window should remain available");
+
+        assert_eq!(root_action_count.get(), 1);
+        assert_eq!(subtree_action_count.get(), 2);
+    }
+
     struct FocusForwarder {
         a: FocusHandle,
         b: FocusHandle,
+    }
+
+    #[gpui::test]
+    fn built_in_a11y_focus_and_blur_use_qualified_targets(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, cx| FocusForwarder {
+            a: cx.focus_handle(),
+            b: cx.focus_handle(),
+        });
+        let node_id = NodeId(1);
+        let subtree_id = TreeId(Uuid::from_u128(1));
+
+        let update_result = window.update(cx, |this, window, cx| {
+            window.a11y.set_focusable(node_id, this.a.id);
+            window
+                .a11y
+                .focus_ids
+                .insert_qualified(QualifiedA11yNodeId::new(subtree_id, node_id), this.b.id);
+
+            let request = |action, target_tree| ActionRequest {
+                action,
+                target_tree,
+                target_node: node_id,
+                data: None,
+            };
+
+            window.handle_a11y_action(request(Action::Focus, subtree_id), cx);
+            assert!(this.b.is_focused(window));
+            window.handle_a11y_action(request(Action::Focus, TreeId::ROOT), cx);
+            assert!(this.a.is_focused(window));
+            window.handle_a11y_action(request(Action::Blur, subtree_id), cx);
+            assert!(this.a.is_focused(window));
+            window.handle_a11y_action(request(Action::Focus, subtree_id), cx);
+            window.handle_a11y_action(request(Action::Blur, subtree_id), cx);
+            assert!(window.focus.is_none());
+            window.handle_a11y_action(request(Action::Focus, TreeId::ROOT), cx);
+            window.handle_a11y_action(request(Action::Blur, TreeId::ROOT), cx);
+            assert!(window.focus.is_none());
+        });
+        assert!(update_result.is_ok(), "test window should remain available");
+    }
+
+    #[gpui::test]
+    fn built_in_a11y_click_uses_qualified_bounds(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, cx| FocusForwarder {
+            a: cx.focus_handle(),
+            b: cx.focus_handle(),
+        });
+        let node_id = NodeId(1);
+        let subtree_id = TreeId(Uuid::from_u128(1));
+        let unrelated_tree_id = TreeId(Uuid::from_u128(2));
+        let root_bounds = Bounds::new(point(px(10.), px(20.)), size(px(8.), px(10.)));
+        let subtree_bounds = Bounds::new(point(px(30.), px(40.)), size(px(12.), px(14.)));
+        let mouse_down_positions = Rc::new(RefCell::new(Vec::new()));
+
+        let update_result = window.update(cx, |_, window, cx| {
+            window
+                .a11y
+                .node_bounds
+                .insert_qualified(QualifiedA11yNodeId::root(node_id), root_bounds);
+            window.a11y.node_bounds.insert_qualified(
+                QualifiedA11yNodeId::new(subtree_id, node_id),
+                subtree_bounds,
+            );
+            window.rendered_frame.mouse_listeners.push(Some(Box::new({
+                let mouse_down_positions = mouse_down_positions.clone();
+                move |event, phase, _, _| {
+                    if matches!(phase, DispatchPhase::Bubble)
+                        && let Some(event) = event.downcast_ref::<MouseDownEvent>()
+                    {
+                        mouse_down_positions.borrow_mut().push(event.position);
+                    }
+                }
+            })));
+
+            let request = |target_tree| ActionRequest {
+                action: Action::Click,
+                target_tree,
+                target_node: node_id,
+                data: None,
+            };
+
+            window.handle_a11y_action(request(TreeId::ROOT), cx);
+            window.handle_a11y_action(request(subtree_id), cx);
+            window.handle_a11y_action(request(unrelated_tree_id), cx);
+        });
+        assert!(update_result.is_ok(), "test window should remain available");
+        assert_eq!(
+            *mouse_down_positions.borrow(),
+            vec![root_bounds.center(), subtree_bounds.center()]
+        );
     }
 
     impl Render for FocusForwarder {
